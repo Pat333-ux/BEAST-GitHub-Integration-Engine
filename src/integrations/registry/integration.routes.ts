@@ -1,24 +1,19 @@
 
-import { Router, type Request, type Response, type NextFunction, type RequestHandler } from "express";
-import { z } from "zod";
+import {
+  Router,
+  type Request,
+  type Response,
+  type NextFunction,
+  type RequestHandler,
+} from "express";
 
 import {
   IntegrationRegistryService,
-  IntegrationNotFoundError,
   IntegrationServiceValidationError,
-} from "./integration.service";
-
-import {
-  DuplicateIntegrationError,
-  InvalidIntegrationRepositoryInputError,
-} from "./integration.repository";
-
-import { IntegrationStatus } from "./integration-status";
-
-import type {
-  IntegrationRegistrationInput,
-  IntegrationStatusChangeInput,
-  IntegrationEvidenceInput,
+  IntegrationNotFoundError,
+  type IntegrationRegistrationInput,
+  type IntegrationStatusChangeInput,
+  type IntegrationEvidenceInput,
 } from "./integration.service";
 
 import type {
@@ -27,218 +22,288 @@ import type {
 
 import type {
   IntegrationRecord,
-  IntegrationVerificationRequest,
 } from "./integration.types";
 
-/**
- * Integration Registry HTTP Routes
- *
- * All routes require an injected administrative authentication and
- * authorization middleware.
- *
- * This module does not implement authentication itself. The application
- * must supply middleware that verifies identity, role, and permission.
- *
- * These endpoints manage registry metadata. They do not themselves
- * establish external agency access or execute external integrations.
- */
+import {
+  IntegrationStatus,
+} from "./integration-status";
 
-export interface IntegrationRoutesOptions {
+export type IntegrationPermission =
+  | "integrations:read"
+  | "integrations:register"
+  | "integrations:manage"
+  | "integrations:approve";
+
+export interface IntegrationRouteDependencies {
   service: IntegrationRegistryService;
 
   /**
-   * Must authenticate the caller and authorize access to the
-   * integration-registry administration functions.
+   * Must validate the caller's identity.
+   * This middleware is mandatory.
    */
-  requireAdmin: RequestHandler;
+  authenticate: RequestHandler;
+
+  /**
+   * Must enforce the requested permission using the
+   * authenticated principal and applicable role policies.
+   */
+  requirePermission: (
+    permission: IntegrationPermission,
+  ) => RequestHandler;
 }
 
-const textSchema = z.string().trim().min(1).max(500);
+interface RouteError extends Error {
+  statusCode?: number;
+}
 
-const registrationSchema = z.object({
-  id: textSchema.max(120),
-  code: textSchema.max(120),
-  name: textSchema.max(250),
-  description: z.string().trim().min(1).max(2000),
-  category: textSchema.max(80),
-  owner: textSchema.max(200),
-  metadata: z.record(z.string(), z.unknown()).optional(),
-});
-
-const statusChangeSchema = z.object({
-  targetStatus: z.nativeEnum(IntegrationStatus),
-  reason: z.string().trim().min(5).max(2000),
-  changedBy: textSchema.max(200),
-});
-
-const evidenceSchema = z.object({
-  type: textSchema.max(100),
-  reference: textSchema.max(1000),
-  verifiedBy: textSchema.max(200),
-  verifiedAt: z.string().datetime({ offset: true }),
-  expiresAt: z.string().datetime({ offset: true }).optional(),
-  notes: z.string().trim().max(2000).optional(),
-});
-
-const scopesSchema = z.object({
-  scopes: z.array(textSchema.max(250)).min(1).max(100),
-  approvedBy: textSchema.max(200),
-  approvalReference: textSchema.max(1000),
-});
-
-const endpointsSchema = z.object({
-  endpoints: z
-    .array(
-      z.object({
-        url: z.string().url(),
-      }).passthrough(),
-    )
-    .min(1)
-    .max(50),
-  approvedBy: textSchema.max(200),
-  approvalReference: textSchema.max(1000),
-});
-
-const verificationRequestSchema = z.object({
-  request: z.record(z.string(), z.unknown()),
-});
-
-const searchQuerySchema = z.object({
-  category: z.string().trim().min(1).optional(),
-  status: z.nativeEnum(IntegrationStatus).optional(),
-  enabled: z.enum(["true", "false"]).optional(),
-  owner: z.string().trim().min(1).optional(),
-  discoveryOnly: z.enum(["true", "false"]).optional(),
-  text: z.string().trim().min(1).optional(),
-  limit: z.coerce.number().int().min(1).max(500).optional(),
-  offset: z.coerce.number().int().min(0).optional(),
-});
-
-type AsyncRouteHandler = (
-  request: Request,
-  response: Response,
-  next: NextFunction,
-) => Promise<void>;
-
-function asyncRoute(handler: AsyncRouteHandler): RequestHandler {
+function asyncHandler(
+  handler: (
+    request: Request,
+    response: Response,
+    next: NextFunction,
+  ) => Promise<void>,
+): RequestHandler {
   return (request, response, next) => {
     void handler(request, response, next).catch(next);
   };
 }
 
-function parseBody<T>(
-  schema: z.ZodType<T>,
-  body: unknown,
-): T {
-  const result = schema.safeParse(body);
+function isObject(
+  value: unknown,
+): value is Record<string, unknown> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value)
+  );
+}
 
-  if (!result.success) {
+function requireBodyObject(
+  body: unknown,
+): Record<string, unknown> {
+  if (!isObject(body)) {
     throw new IntegrationServiceValidationError(
-      result.error.issues
-        .map((issue) => `${issue.path.join(".")}: ${issue.message}`)
-        .join("; "),
+      "Request body must be a JSON object.",
     );
   }
 
-  return result.data;
+  return body;
+}
+
+function requireString(
+  value: unknown,
+  field: string,
+): string {
+  if (typeof value !== "string" || !value.trim()) {
+    throw new IntegrationServiceValidationError(
+      `${field} must be a non-empty string.`,
+    );
+  }
+
+  return value.trim();
+}
+
+function requireStringArray(
+  value: unknown,
+  field: string,
+): string[] {
+  if (
+    !Array.isArray(value) ||
+    value.length === 0 ||
+    !value.every(
+      (item) => typeof item === "string" && item.trim().length > 0,
+    )
+  ) {
+    throw new IntegrationServiceValidationError(
+      `${field} must be a non-empty array of strings.`,
+    );
+  }
+
+  return value.map((item: string) => item.trim());
+}
+
+function parseBoolean(
+  value: unknown,
+  field: string,
+): boolean | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+
+  if (value === "true" || value === true) {
+    return true;
+  }
+
+  if (value === "false" || value === false) {
+    return false;
+  }
+
+  throw new IntegrationServiceValidationError(
+    `${field} must be true or false.`,
+  );
+}
+
+function parseInteger(
+  value: unknown,
+  field: string,
+  defaultValue: number,
+  maximum: number,
+): number {
+  if (value === undefined) {
+    return defaultValue;
+  }
+
+  const parsed = Number(value);
+
+  if (
+    !Number.isInteger(parsed) ||
+    parsed < 0 ||
+    parsed > maximum
+  ) {
+    throw new IntegrationServiceValidationError(
+      `${field} must be an integer between 0 and ${maximum}.`,
+    );
+  }
+
+  return parsed;
 }
 
 function parseSearch(
   query: Request["query"],
 ): IntegrationRepositorySearch {
-  const parsed = searchQuerySchema.safeParse(query);
+  const allowedStatuses = Object.values(IntegrationStatus);
 
-  if (!parsed.success) {
+  const status =
+    typeof query.status === "string"
+      ? query.status
+      : undefined;
+
+  if (
+    status &&
+    !allowedStatuses.includes(status as IntegrationStatus)
+  ) {
     throw new IntegrationServiceValidationError(
-      parsed.error.issues
-        .map((issue) => `${issue.path.join(".")}: ${issue.message}`)
-        .join("; "),
+      "Invalid integration status filter.",
     );
   }
 
-  const value = parsed.data;
+  const category =
+    typeof query.category === "string"
+      ? query.category
+      : undefined;
+
+  const limit = parseInteger(
+    query.limit,
+    "limit",
+    100,
+    500,
+  );
+
+  const offset = parseInteger(
+    query.offset,
+    "offset",
+    0,
+    100000,
+  );
 
   return {
-    ...(value.category
-      ? { category: value.category as IntegrationRecord["category"] }
+    ...(category ? { category: category as IntegrationRecord["category"] } : {}),
+    ...(status ? { status: status as IntegrationStatus } : {}),
+    ...(parseBoolean(query.enabled, "enabled") !== undefined
+      ? { enabled: parseBoolean(query.enabled, "enabled") }
       : {}),
-    ...(value.status ? { status: value.status } : {}),
-    ...(value.enabled !== undefined
-      ? { enabled: value.enabled === "true" }
+    ...(typeof query.owner === "string"
+      ? { owner: query.owner }
       : {}),
-    ...(value.owner ? { owner: value.owner } : {}),
-    ...(value.discoveryOnly !== undefined
-      ? { discoveryOnly: value.discoveryOnly === "true" }
+    ...(parseBoolean(query.discoveryOnly, "discoveryOnly") !== undefined
+      ? {
+          discoveryOnly: parseBoolean(
+            query.discoveryOnly,
+            "discoveryOnly",
+          ),
+        }
       : {}),
-    ...(value.text ? { text: value.text } : {}),
-    ...(value.limit !== undefined ? { limit: value.limit } : {}),
-    ...(value.offset !== undefined ? { offset: value.offset } : {}),
+    ...(typeof query.text === "string"
+      ? { text: query.text }
+      : {}),
+    limit,
+    offset,
   };
 }
 
-function sendRouteError(
-  error: unknown,
-  response: Response,
-  next: NextFunction,
-): void {
+function mapError(error: unknown): {
+  statusCode: number;
+  message: string;
+} {
   if (error instanceof IntegrationNotFoundError) {
-    response.status(404).json({
-      error: "INTEGRATION_NOT_FOUND",
-      message: error.message,
-    });
-    return;
+    return { statusCode: 404, message: error.message };
+  }
+
+  if (error instanceof IntegrationServiceValidationError) {
+    return { statusCode: 400, message: error.message };
   }
 
   if (
-    error instanceof IntegrationServiceValidationError ||
-    error instanceof InvalidIntegrationRepositoryInputError
+    error instanceof Error &&
+    "field" in error &&
+    error.name === "DuplicateIntegrationError"
   ) {
-    response.status(400).json({
-      error: "INVALID_INTEGRATION_REQUEST",
-      message: error.message,
-    });
-    return;
+    return { statusCode: 409, message: error.message };
   }
 
-  if (error instanceof DuplicateIntegrationError) {
-    response.status(409).json({
-      error: "DUPLICATE_INTEGRATION",
-      message: error.message,
-    });
-    return;
+  const routeError = error as RouteError;
+
+  if (
+    typeof routeError?.statusCode === "number" &&
+    routeError.statusCode >= 400 &&
+    routeError.statusCode < 500
+  ) {
+    return {
+      statusCode: routeError.statusCode,
+      message: routeError.message,
+    };
   }
 
-  next(error);
+  return {
+    statusCode: 500,
+    message: "An unexpected registry error occurred.",
+  };
 }
 
-function withRouteErrorHandling(
-  handler: AsyncRouteHandler,
-): RequestHandler {
-  return asyncRoute(async (request, response, next) => {
-    try {
-      await handler(request, response, next);
-    } catch (error) {
-      sendRouteError(error, response, next);
-    }
-  });
-}
-
-export function createIntegrationRegistryRouter(
-  options: IntegrationRoutesOptions,
+export function createIntegrationRouter(
+  dependencies: IntegrationRouteDependencies,
 ): Router {
   const router = Router();
-  const { service } = options;
+  const { service } = dependencies;
 
-  // No registry endpoint is accessible without administrative permission.
-  router.use(options.requireAdmin);
+  // Authentication is applied to every route.
+  router.use(dependencies.authenticate);
 
-  /**
-   * GET /summary
-   * Returns aggregate registry counts.
-   */
+  // GET /integrations
+  router.get(
+    "/",
+    dependencies.requirePermission("integrations:read"),
+    asyncHandler(async (request, response) => {
+      const search = parseSearch(request.query);
+      const records = await service.search(search);
+      const total = await service.count(search);
+
+      response.status(200).json({
+        data: records,
+        pagination: {
+          limit: search.limit,
+          offset: search.offset,
+          total,
+        },
+      });
+    }),
+  );
+
+  // GET /integrations/summary
   router.get(
     "/summary",
-    withRouteErrorHandling(async (_request, response) => {
+    dependencies.requirePermission("integrations:read"),
+    asyncHandler(async (_request, response) => {
       const summary = await service.getRegistrySummary();
 
       response.status(200).json({
@@ -247,13 +312,11 @@ export function createIntegrationRegistryRouter(
     }),
   );
 
-  /**
-   * GET /discovery
-   * Lists planned, disabled discovery targets.
-   */
+  // GET /integrations/discovery-targets
   router.get(
-    "/discovery",
-    withRouteErrorHandling(async (_request, response) => {
+    "/discovery-targets",
+    dependencies.requirePermission("integrations:read"),
+    asyncHandler(async (_request, response) => {
       const records = await service.getDiscoveryTargets();
 
       response.status(200).json({
@@ -263,16 +326,11 @@ export function createIntegrationRegistryRouter(
     }),
   );
 
-  /**
-   * GET /operational
-   * Lists records marked operational.
-   *
-   * Runtime network access still requires independent authorization
-   * and security checks in the outbound gateway.
-   */
+  // GET /integrations/operational
   router.get(
     "/operational",
-    withRouteErrorHandling(async (_request, response) => {
+    dependencies.requirePermission("integrations:read"),
+    asyncHandler(async (_request, response) => {
       const records = await service.getOperationalIntegrations();
 
       response.status(200).json({
@@ -282,74 +340,11 @@ export function createIntegrationRegistryRouter(
     }),
   );
 
-  /**
-   * GET /
-   * Searches the registry.
-   */
-  router.get(
-    "/",
-    withRouteErrorHandling(async (request, response) => {
-      const search = parseSearch(request.query);
-      const [records, total] = await Promise.all([
-        service.search(search),
-        service.count(search),
-      ]);
-
-      response.status(200).json({
-        data: records,
-        pagination: {
-          limit: search.limit ?? null,
-          offset: search.offset ?? 0,
-          total,
-        },
-      });
-    }),
-  );
-
-  /**
-   * POST /
-   * Registers a new discovery target.
-   *
-   * Registration always begins in PLANNED and disabled state.
-   */
-  router.post(
-    "/",
-    withRouteErrorHandling(async (request, response) => {
-      const input = parseBody(
-        registrationSchema,
-        request.body,
-      ) as IntegrationRegistrationInput;
-
-      const record = await service.register(input);
-
-      response.status(201).json({
-        data: record,
-      });
-    }),
-  );
-
-  /**
-   * GET /code/:code
-   * Retrieves an integration by its stable code.
-   */
-  router.get(
-    "/code/:code",
-    withRouteErrorHandling(async (request, response) => {
-      const record = await service.getByCode(request.params.code);
-
-      response.status(200).json({
-        data: record,
-      });
-    }),
-  );
-
-  /**
-   * GET /:id
-   * Retrieves one integration record.
-   */
+  // GET /integrations/:id
   router.get(
     "/:id",
-    withRouteErrorHandling(async (request, response) => {
+    dependencies.requirePermission("integrations:read"),
+    asyncHandler(async (request, response) => {
       const record = await service.getById(request.params.id);
 
       response.status(200).json({
@@ -358,17 +353,52 @@ export function createIntegrationRegistryRouter(
     }),
   );
 
-  /**
-   * POST /:id/status
-   * Requests a lifecycle status transition.
-   */
+  // POST /integrations
   router.post(
+    "/",
+    dependencies.requirePermission("integrations:register"),
+    asyncHandler(async (request, response) => {
+      const body = requireBodyObject(request.body);
+
+      const input: IntegrationRegistrationInput = {
+        id: requireString(body.id, "id"),
+        code: requireString(body.code, "code"),
+        name: requireString(body.name, "name"),
+        description: requireString(
+          body.description,
+          "description",
+        ),
+        category: requireString(
+          body.category,
+          "category",
+        ) as IntegrationRecord["category"],
+        owner: requireString(body.owner, "owner"),
+      };
+
+      const record = await service.register(input);
+
+      response.status(201).json({
+        data: record,
+        message: "Integration registered in planned state.",
+      });
+    }),
+  );
+
+  // PATCH /integrations/:id/status
+  router.patch(
     "/:id/status",
-    withRouteErrorHandling(async (request, response) => {
-      const input = parseBody(
-        statusChangeSchema,
-        request.body,
-      ) as IntegrationStatusChangeInput;
+    dependencies.requirePermission("integrations:manage"),
+    asyncHandler(async (request, response) => {
+      const body = requireBodyObject(request.body);
+
+      const input: IntegrationStatusChangeInput = {
+        targetStatus: requireString(
+          body.targetStatus,
+          "targetStatus",
+        ) as IntegrationStatus,
+        reason: requireString(body.reason, "reason"),
+        changedBy: requireString(body.changedBy, "changedBy"),
+      };
 
       const record = await service.changeStatus(
         request.params.id,
@@ -377,111 +407,155 @@ export function createIntegrationRegistryRouter(
 
       response.status(200).json({
         data: record,
+        message: "Integration status updated.",
       });
     }),
   );
 
-  /**
-   * POST /:id/evidence
-   * Adds a verification evidence reference.
-   */
+  // POST /integrations/:id/evidence
   router.post(
     "/:id/evidence",
-    withRouteErrorHandling(async (request, response) => {
-      const input = parseBody(
-        evidenceSchema,
-        request.body,
-      ) as IntegrationEvidenceInput;
+    dependencies.requirePermission("integrations:approve"),
+    asyncHandler(async (request, response) => {
+      const body = requireBodyObject(request.body);
+
+      const input: IntegrationEvidenceInput = {
+        type: requireString(body.type, "type") as
+          IntegrationRecord["evidence"][number]["type"],
+        reference: requireString(
+          body.reference,
+          "reference",
+        ),
+        verifiedBy: requireString(
+          body.verifiedBy,
+          "verifiedBy",
+        ),
+        verifiedAt: requireString(
+          body.verifiedAt,
+          "verifiedAt",
+        ),
+        ...(typeof body.expiresAt === "string"
+          ? { expiresAt: body.expiresAt }
+          : {}),
+        ...(typeof body.notes === "string"
+          ? { notes: body.notes }
+          : {}),
+      };
 
       const record = await service.addEvidence(
         request.params.id,
         input,
       );
 
-      response.status(200).json({
+      response.status(201).json({
         data: record,
+        message: "Evidence reference recorded for review.",
       });
     }),
   );
 
-  /**
-   * PUT /:id/scopes
-   * Records documented authorization scopes.
-   */
+  // PUT /integrations/:id/authorization-scopes
   router.put(
-    "/:id/scopes",
-    withRouteErrorHandling(async (request, response) => {
-      const input = parseBody(
-        scopesSchema,
-        request.body,
+    "/:id/authorization-scopes",
+    dependencies.requirePermission("integrations:approve"),
+    asyncHandler(async (request, response) => {
+      const body = requireBodyObject(request.body);
+
+      const scopes = requireStringArray(
+        body.scopes,
+        "scopes",
       );
 
       const record = await service.setAuthorizationScopes(
         request.params.id,
-        input.scopes,
-        input.approvedBy,
-        input.approvalReference,
+        scopes,
+        requireString(body.approvedBy, "approvedBy"),
+        requireString(
+          body.approvalReference,
+          "approvalReference",
+        ),
       );
 
       response.status(200).json({
         data: record,
+        message: "Authorization scope reference recorded.",
       });
     }),
   );
 
-  /**
-   * PUT /:id/endpoints
-   * Records proposed or approved endpoint definitions.
-   *
-   * This route does not prove endpoint ownership or safety.
-   * Network destination validation must occur before any connection.
-   */
+  // PUT /integrations/:id/endpoints
   router.put(
     "/:id/endpoints",
-    withRouteErrorHandling(async (request, response) => {
-      const input = parseBody(
-        endpointsSchema,
-        request.body,
-      );
+    dependencies.requirePermission("integrations:approve"),
+    asyncHandler(async (request, response) => {
+      const body = requireBodyObject(request.body);
+
+      if (!Array.isArray(body.endpoints) || body.endpoints.length === 0) {
+        throw new IntegrationServiceValidationError(
+          "endpoints must be a non-empty array.",
+        );
+      }
 
       const record = await service.setEndpoints(
         request.params.id,
-        input.endpoints as IntegrationRecord["endpoints"],
-        input.approvedBy,
-        input.approvalReference,
+        body.endpoints as IntegrationRecord["endpoints"],
+        requireString(body.approvedBy, "approvedBy"),
+        requireString(
+          body.approvalReference,
+          "approvalReference",
+        ),
       );
 
       response.status(200).json({
         data: record,
+        message: "Endpoint approval reference recorded.",
       });
     }),
   );
 
-  /**
-   * POST /:id/verification-requests
-   * Records a request for independent verification.
-   *
-   * A request is not verification approval.
-   */
+  // POST /integrations/:id/verification-requests
   router.post(
     "/:id/verification-requests",
-    withRouteErrorHandling(async (request, response) => {
-      const input = parseBody(
-        verificationRequestSchema,
-        request.body,
-      );
+    dependencies.requirePermission("integrations:approve"),
+    asyncHandler(async (request, response) => {
+      const body = requireBodyObject(request.body);
 
       const record = await service.recordVerificationRequest(
         request.params.id,
-        input.request as IntegrationVerificationRequest,
+        body as IntegrationRecord extends never
+          ? never
+          : Parameters<
+              IntegrationRegistryService["recordVerificationRequest"]
+            >[1],
       );
 
       response.status(202).json({
         data: record,
-        verificationState: "PENDING_INDEPENDENT_REVIEW",
+        message: "Verification request submitted for independent review.",
       });
     }),
   );
 
   return router;
 }
+
+/**
+ * Mount this error handler after the integration router.
+ *
+ * Do not return stack traces, credentials, tokens, request bodies,
+ * or internal infrastructure details to API clients.
+ */
+export const integrationRouteErrorHandler: RequestHandler = (
+  error: unknown,
+  _request,
+  response,
+  _next,
+) => {
+  const mapped = mapError(error);
+
+  response.status(mapped.statusCode).json({
+    error: {
+      message: mapped.message,
+    },
+  });
+};
